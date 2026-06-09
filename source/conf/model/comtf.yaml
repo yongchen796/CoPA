@@ -1,0 +1,20 @@
+name: ComBrainTF
+sizes: [360, 16]  # 8 functional communities x 2 prototypes
+pooling: [false,true]
+pos_encoding: none  # identity, none
+orthogonal: true
+freeze_center: false
+project_assignment: true
+assignment_similarity: dot
+assignment_temperature: 1.0
+use_dec_encoder: true
+dec_encoder_hidden_size: 32
+pool_original_features: false
+community_constrained_prototypes: true
+prototypes_per_community: 2
+pos_embed_dim: 360
+nhead: 8
+num_MHSA: 1
+dropout: 0.0
+transformer_hidden_size: 1024
+token_mlp_hidden_size: 512

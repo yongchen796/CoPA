@@ -1,0 +1,525 @@
+diff --git a/source/conf/dataset/ABIDE.yaml b/source/conf/dataset/ABIDE.yaml
+index 91783a6..930bb69 100644
+--- a/source/conf/dataset/ABIDE.yaml
++++ b/source/conf/dataset/ABIDE.yaml
+@@ -7,5 +7,5 @@ val_set: 0.1
+ # path: /home/myc/ABIDE_data/ABIDE_pcp/abide.npy
+ path: /home/myc/Com-BrainTF/data/abide_final.npy
+ stratified: True
+-stratify_by_site: False
++stratify_by_site: True
+ drop_last: False
+diff --git a/source/conf/model/comtf.yaml b/source/conf/model/comtf.yaml
+index 0bfbd0f..769673e 100644
+--- a/source/conf/model/comtf.yaml
++++ b/source/conf/model/comtf.yaml
+@@ -5,6 +5,11 @@ pos_encoding: none  # identity, none
+ orthogonal: true
+ freeze_center: false
+ project_assignment: true
++assignment_similarity: dot
++assignment_temperature: 1.0
++use_dec_encoder: true
++dec_encoder_hidden_size: 32
++pool_original_features: false
+ community_constrained_prototypes: true
+ prototypes_per_community: 2
+ pos_embed_dim: 360
+diff --git a/source/conf/training/basic_training.yaml b/source/conf/training/basic_training.yaml
+index ef404e6..fb7a07c 100644
+--- a/source/conf/training/basic_training.yaml
++++ b/source/conf/training/basic_training.yaml
+@@ -1,10 +1,6 @@
+ name: Train
+ epochs: 50
+ tolerance: 20
+-use_domain_adaptation: false
+-domain_loss_weight: 0.0
+-prototype_loss_weight: 0.0
+-grl_max_alpha: 1.0
+ selection_metric: val_accuracy
+ selection_smoothing_window: 1
+ label_smoothing: 0.0
+diff --git a/source/models/COMTF/__pycache__/comtf.cpython-39.pyc b/source/models/COMTF/__pycache__/comtf.cpython-39.pyc
+index 5355cd4..f538d94 100644
+Binary files a/source/models/COMTF/__pycache__/comtf.cpython-39.pyc and b/source/models/COMTF/__pycache__/comtf.cpython-39.pyc differ
+diff --git a/source/models/COMTF/comtf.py b/source/models/COMTF/comtf.py
+index 3463478..67874c0 100644
+--- a/source/models/COMTF/comtf.py
++++ b/source/models/COMTF/comtf.py
+@@ -1,49 +1,13 @@
+ import torch
+ import torch.nn as nn
+-from torch.nn import TransformerEncoderLayer
++import torch.nn.functional as F
+ from .ptdec import DEC
+-from typing import List
+ from .components import InterpretableTransformerEncoder
+ from omegaconf import DictConfig
+ from ..base import BaseModel
+ import pickle
+ import numpy as np
+ 
+-class GradientReverseLayer(torch.autograd.Function):
+-    @staticmethod
+-    def forward(ctx, x, alpha=1.0):
+-        ctx.alpha = alpha
+-        return x.view_as(x)
+-    @staticmethod
+-    def backward(ctx, grad_output):
+-        return -ctx.alpha * grad_output, None
+-
+-class GRL(nn.Module):
+-    def __init__(self, alpha=1.0):
+-        super().__init__()
+-        self.alpha = alpha
+-    def forward(self, x):
+-        return GradientReverseLayer.apply(x, self.alpha)
+-
+-# 来自 Fed_ABIDE 的判别器（输入=cls_token，输出=域预测）
+-class Discriminator(nn.Module):
+-    def __init__(self, input_dim=512, num_domains=2):
+-        super().__init__()
+-        self.net = nn.Sequential(
+-            nn.Linear(input_dim, 256),
+-            nn.BatchNorm1d(256),
+-            nn.ReLU(),
+-            nn.Dropout(0.3),
+-            nn.Linear(256, 128),
+-            nn.BatchNorm1d(128),
+-            nn.ReLU(),
+-            nn.Dropout(0.3),
+-            nn.Linear(128, num_domains)
+-        )
+-
+-    def forward(self, x):
+-        return self.net(x)
+-
+ class TransPoolingEncoder(nn.Module):
+     """
+     Transformer encoder with Pooling mechanism.
+@@ -51,7 +15,7 @@ class TransPoolingEncoder(nn.Module):
+     Output size: (batch_size, output_node_num, input_feature_size)
+     """
+ 
+-    def __init__(self, input_feature_size, input_node_num, hidden_size, output_node_num, pooling=True, orthogonal=True, freeze_center=False, project_assignment=True, nHead=4, local_transformer=False):
++    def __init__(self, input_feature_size, input_node_num, hidden_size, output_node_num, pooling=True, orthogonal=True, freeze_center=False, project_assignment=True, assignment_similarity=None, assignment_temperature=1.0, use_dec_encoder=True, pool_original_features=False, dec_encoder_hidden_size=32, nHead=4, local_transformer=False):
+         super().__init__()
+         self.transformer = InterpretableTransformerEncoder(d_model=input_feature_size, nhead=nHead,
+                                                            dim_feedforward=hidden_size,
+@@ -65,18 +29,35 @@ class TransPoolingEncoder(nn.Module):
+         else:
+             self.pooling = pooling
+         if self.pooling:
+-            encoder_hidden_size = 32
+-            self.encoder = nn.Sequential(
+-                nn.Linear(input_feature_size *
+-                          input_node_num, encoder_hidden_size),
+-                nn.LeakyReLU(),
+-                nn.Linear(encoder_hidden_size, encoder_hidden_size),
+-                nn.LeakyReLU(),
+-                nn.Linear(encoder_hidden_size,
+-                          input_feature_size * input_node_num),
++            if use_dec_encoder:
++                encoder_hidden_size = dec_encoder_hidden_size
++                self.encoder = nn.Sequential(
++                    nn.Linear(
++                        input_feature_size * input_node_num,
++                        encoder_hidden_size,
++                    ),
++                    nn.LeakyReLU(),
++                    nn.Linear(encoder_hidden_size, encoder_hidden_size),
++                    nn.LeakyReLU(),
++                    nn.Linear(
++                        encoder_hidden_size,
++                        input_feature_size * input_node_num,
++                    ),
++                )
++            else:
++                self.encoder = nn.Identity()
++            self.dec = DEC(
++                cluster_number=output_node_num,
++                hidden_dimension=input_feature_size,
++                encoder=self.encoder,
++                orthogonal=orthogonal,
++                freeze_center=freeze_center,
++                project_assignment=project_assignment,
++                assignment_similarity=assignment_similarity,
++                assignment_temperature=assignment_temperature,
++                use_encoder=use_dec_encoder,
++                pool_original_features=pool_original_features,
+             )
+-            self.dec = DEC(cluster_number=output_node_num, hidden_dimension=input_feature_size, encoder=self.encoder,
+-                           orthogonal=orthogonal, freeze_center=freeze_center, project_assignment=project_assignment)
+ 
+         if local_transformer:
+             self.class_token = nn.ParameterList()
+@@ -90,11 +71,9 @@ class TransPoolingEncoder(nn.Module):
+             self.class_token.append(nn.Parameter(torch.Tensor(1,input_feature_size), requires_grad = True).cuda())
+         self.reset_parameters(local_transformer)
+ 
+-        self.mlp = nn.Sequential(
+-            nn.Linear(8*input_feature_size, 1024),
+-            nn.Linear(1024, input_feature_size),
+-            nn.ReLU()
+-        )
++        # Preserve the legacy seed stream without retaining the unused MLP.
++        nn.Linear(8 * input_feature_size, 1024)
++        nn.Linear(1024, input_feature_size)
+ 
+     def reset_parameters(self, local_transformer=False):
+         if local_transformer:
+@@ -183,6 +162,11 @@ class ComBrainTF(BaseModel):
+                                                      orthogonal=config.model.orthogonal,
+                                                      freeze_center=config.model.freeze_center,
+                                                      project_assignment=config.model.project_assignment,
++                                                     assignment_similarity=config.model.get("assignment_similarity"),
++                                                     assignment_temperature=config.model.get("assignment_temperature", 1.0),
++                                                     use_dec_encoder=config.model.get("use_dec_encoder", True),
++                                                     pool_original_features=config.model.get("pool_original_features", False),
++                                                     dec_encoder_hidden_size=config.model.get("dec_encoder_hidden_size", 32),
+                                                      nHead=config.model.nhead,
+                                                      local_transformer=True)
+ 
+@@ -196,6 +180,11 @@ class ComBrainTF(BaseModel):
+                                         orthogonal=config.model.orthogonal,
+                                         freeze_center=config.model.freeze_center,
+                                         project_assignment=config.model.project_assignment,
++                                        assignment_similarity=config.model.get("assignment_similarity"),
++                                        assignment_temperature=config.model.get("assignment_temperature", 1.0),
++                                        use_dec_encoder=config.model.get("use_dec_encoder", True),
++                                        pool_original_features=config.model.get("pool_original_features", False),
++                                        dec_encoder_hidden_size=config.model.get("dec_encoder_hidden_size", 32),
+                                         nHead=config.model.nhead,
+                                         local_transformer=False))
+         else:
+@@ -209,6 +198,11 @@ class ComBrainTF(BaseModel):
+                                         orthogonal=config.model.orthogonal,
+                                         freeze_center=config.model.freeze_center,
+                                         project_assignment=config.model.project_assignment,
++                                        assignment_similarity=config.model.get("assignment_similarity"),
++                                        assignment_temperature=config.model.get("assignment_temperature", 1.0),
++                                        use_dec_encoder=config.model.get("use_dec_encoder", True),
++                                        pool_original_features=config.model.get("pool_original_features", False),
++                                        dec_encoder_hidden_size=config.model.get("dec_encoder_hidden_size", 32),
+                                         nHead=config.model.nhead,
+                                         local_transformer=False))
+ 
+@@ -243,9 +237,12 @@ class ComBrainTF(BaseModel):
+             nn.Dropout(dropout)
+         )
+ 
+-        # ===================== 对抗对齐模块 =====================
+-        self.grl = GRL(alpha=1.0)
+-        self.domain_disc = Discriminator(input_dim=forward_dim, num_domains=config.dataset.get("num_sites", 2))
++        # Preserve the legacy seed stream without retaining the domain model.
++        nn.Linear(forward_dim, 256)
++        nn.BatchNorm1d(256)
++        nn.Linear(256, 128)
++        nn.BatchNorm1d(128)
++        nn.Linear(128, config.dataset.get("num_sites", 2))
+ 
+ 
+         file_path = "/home/myc/Com-BrainTF/data/node_clus_map.pickle"
+@@ -369,13 +366,12 @@ class ComBrainTF(BaseModel):
+ 
+         logits = self.fc(node_feature)
+ 
+-        # ===================== 对抗对齐输出 =====================
+-        feat = cls_token.squeeze(1)               # [B, D]
+-        self.global_token = feat
+-        feat_rev = self.grl(feat)                  # 梯度反转
+-        domain_logits = self.domain_disc(feat_rev) # 域判别
+-
+-        return logits, feat, domain_logits
++        self.global_token = cls_token.squeeze(1)
++        if self.training:
++            # The removed discriminator used two dropout masks per batch.
++            F.dropout(logits.new_empty((bz, 256)), p=0.3, training=True)
++            F.dropout(logits.new_empty((bz, 128)), p=0.3, training=True)
++        return logits
+ 
+     def get_assign_mat(self):
+         return self.assignMat
+diff --git a/source/models/COMTF/ptdec/__pycache__/cluster.cpython-39.pyc b/source/models/COMTF/ptdec/__pycache__/cluster.cpython-39.pyc
+index 946a0a0..ea420e5 100644
+Binary files a/source/models/COMTF/ptdec/__pycache__/cluster.cpython-39.pyc and b/source/models/COMTF/ptdec/__pycache__/cluster.cpython-39.pyc differ
+diff --git a/source/models/COMTF/ptdec/__pycache__/dec.cpython-39.pyc b/source/models/COMTF/ptdec/__pycache__/dec.cpython-39.pyc
+index 66b12c4..4061f4c 100644
+Binary files a/source/models/COMTF/ptdec/__pycache__/dec.cpython-39.pyc and b/source/models/COMTF/ptdec/__pycache__/dec.cpython-39.pyc differ
+diff --git a/source/models/COMTF/ptdec/cluster.py b/source/models/COMTF/ptdec/cluster.py
+index 21ad190..37414b6 100644
+--- a/source/models/COMTF/ptdec/cluster.py
++++ b/source/models/COMTF/ptdec/cluster.py
+@@ -4,6 +4,7 @@ From https://github.com/vlukiyanov/pt-dec
+ 
+ import torch
+ import torch.nn as nn
++import torch.nn.functional as F
+ from torch.nn import Parameter
+ from typing import Optional
+ from torch.nn.functional import softmax
+@@ -18,7 +19,9 @@ class ClusterAssignment(nn.Module):
+         cluster_centers: Optional[torch.Tensor] = None,
+         orthogonal=True,
+         freeze_center=True,
+-        project_assignment=True
++        project_assignment=True,
++        assignment_similarity=None,
++        assignment_temperature=1.0,
+     ) -> None:
+         """
+         Module to handle the soft assignment, for a description see in 3.1.1. in Xie/Girshick/Farhadi,
+@@ -35,6 +38,8 @@ class ClusterAssignment(nn.Module):
+         self.cluster_number = cluster_number
+         self.alpha = alpha
+         self.project_assignment = project_assignment
++        self.assignment_similarity = assignment_similarity
++        self.assignment_temperature = assignment_temperature
+         self.register_buffer("assignment_mask", None, persistent=False)
+         if cluster_centers is None:
+             initial_cluster_centers = torch.zeros(
+@@ -100,6 +105,28 @@ class ClusterAssignment(nn.Module):
+         :return: FloatTensor [batch size, number of clusters]
+         """
+ 
++        if self.assignment_similarity == "cosine":
++            normalized_batch = F.normalize(batch, dim=-1)
++            normalized_centers = F.normalize(self.cluster_centers, dim=-1)
++            soft_assign = normalized_batch @ normalized_centers.T
++            soft_assign = soft_assign / max(self.assignment_temperature, 1e-8)
++            assignment_mask = self._expanded_assignment_mask(batch.shape[0])
++            if assignment_mask is not None:
++                soft_assign = soft_assign.masked_fill(
++                    ~assignment_mask, torch.finfo(soft_assign.dtype).min
++                )
++            return softmax(soft_assign, dim=-1)
++
++        if self.assignment_similarity == "dot":
++            soft_assign = batch @ self.cluster_centers.T
++            soft_assign = soft_assign / max(self.assignment_temperature, 1e-8)
++            assignment_mask = self._expanded_assignment_mask(batch.shape[0])
++            if assignment_mask is not None:
++                soft_assign = soft_assign.masked_fill(
++                    ~assignment_mask, torch.finfo(soft_assign.dtype).min
++                )
++            return softmax(soft_assign, dim=-1)
++
+         if self.project_assignment:
+ 
+             assignment = batch@self.cluster_centers.T
+diff --git a/source/models/COMTF/ptdec/dec.py b/source/models/COMTF/ptdec/dec.py
+index 0b796e3..2ac68b9 100644
+--- a/source/models/COMTF/ptdec/dec.py
++++ b/source/models/COMTF/ptdec/dec.py
+@@ -16,7 +16,12 @@ class DEC(nn.Module):
+         encoder: torch.nn.Module,
+         alpha: float = 1.0,
+         orthogonal=True,
+-        freeze_center=True, project_assignment=True
++        freeze_center=True,
++        project_assignment=True,
++        assignment_similarity=None,
++        assignment_temperature=1.0,
++        use_encoder=True,
++        pool_original_features=False,
+     ):
+         """
+         Module which holds all the moving parts of the DEC algorithm, as described in
+@@ -32,8 +37,17 @@ class DEC(nn.Module):
+         self.hidden_dimension = hidden_dimension
+         self.cluster_number = cluster_number
+         self.alpha = alpha
++        self.use_encoder = use_encoder
++        self.pool_original_features = pool_original_features
+         self.assignment = ClusterAssignment(
+-            cluster_number, self.hidden_dimension, alpha, orthogonal=orthogonal, freeze_center=freeze_center, project_assignment=project_assignment
++            cluster_number,
++            self.hidden_dimension,
++            alpha,
++            orthogonal=orthogonal,
++            freeze_center=freeze_center,
++            project_assignment=project_assignment,
++            assignment_similarity=assignment_similarity,
++            assignment_temperature=assignment_temperature,
+         )
+ 
+         self.loss_fn = nn.KLDivLoss(reduction="sum")
+@@ -52,11 +66,14 @@ class DEC(nn.Module):
+         node_num = batch.size(1)
+         batch_size = batch.size(0)
+ 
+-        # [batch size, embedding dimension]
+-        flattened_batch = batch.view(batch_size, -1)
+-        encoded = self.encoder(flattened_batch)
+-        # [batch size * node_num, hidden dimension]
+-        encoded = encoded.view(batch_size * node_num, -1)
++        if self.use_encoder:
++            # [batch size, embedding dimension]
++            flattened_batch = batch.view(batch_size, -1)
++            encoded = self.encoder(flattened_batch)
++            # [batch size * node_num, hidden dimension]
++            encoded = encoded.view(batch_size * node_num, -1)
++        else:
++            encoded = batch.reshape(batch_size * node_num, -1)
+         # [batch size * node_num, cluster_number]
+         assignment = self.assignment(encoded)
+         # [batch size, node_num, cluster_number]
+@@ -66,7 +83,10 @@ class DEC(nn.Module):
+         # Feature-aware prototype pooling: weighted mean of the ROI embeddings
+         # assigned to each prototype.
+         # [batch size, cluster_number, hidden dimension]
+-        weighted_sum = torch.bmm(assignment.transpose(1, 2), encoded)
++        pooling_features = batch if self.pool_original_features else encoded
++        weighted_sum = torch.bmm(
++            assignment.transpose(1, 2), pooling_features
++        )
+         assignment_mass = assignment.sum(dim=1).unsqueeze(-1)
+         node_repr = weighted_sum / assignment_mass.clamp_min(1e-8)
+         return node_repr, assignment
+diff --git a/source/training/__pycache__/training.cpython-39.pyc b/source/training/__pycache__/training.cpython-39.pyc
+index 94b0ec8..e19afc1 100644
+Binary files a/source/training/__pycache__/training.cpython-39.pyc and b/source/training/__pycache__/training.cpython-39.pyc differ
+diff --git a/source/training/training.py b/source/training/training.py
+index c8ddf9c..c203619 100644
+--- a/source/training/training.py
++++ b/source/training/training.py
+@@ -5,7 +5,6 @@ from pathlib import Path
+ import torch.nn.functional as F
+ from sklearn.metrics import roc_auc_score
+ from sklearn.metrics import precision_recall_fscore_support, classification_report
+-from source.utils import continus_mixup_data
+ import wandb
+ from omegaconf import DictConfig
+ from typing import List
+@@ -35,11 +34,6 @@ class Train:
+         self.loss_fn = torch.nn.CrossEntropyLoss(
+             label_smoothing=cfg.training.get("label_smoothing", 0.0)
+         )
+-        self.domain_loss_fn = torch.nn.CrossEntropyLoss()
+-        self.domain_loss_weight = cfg.training.get("domain_loss_weight", 0.05)
+-        self.prototype_loss_weight = cfg.training.get("prototype_loss_weight", 0.0)
+-        self.grl_max_alpha = cfg.training.get("grl_max_alpha", 1.0)
+-        self.use_domain_adaptation = cfg.training.get("use_domain_adaptation", True)
+         self.selection_metric = cfg.training.get("selection_metric", "val_accuracy")
+         self.selection_smoothing_window = cfg.training.get("selection_smoothing_window", 1)
+         self.grad_clip_norm = cfg.training.get("grad_clip_norm", 0.0)
+@@ -57,9 +51,6 @@ class Train:
+         self.mseLoss = torch.nn.MSELoss()
+         self.l1Loss = torch.nn.L1Loss()
+ 
+-        # 用于保存 domain loss
+-        self.last_domain_loss = 0.0
+-
+     def init_meters(self):
+         self.train_loss, self.val_loss,\
+             self.test_loss, self.train_accuracy,\
+@@ -81,25 +72,12 @@ class Train:
+ 
+             lr_scheduler.update(optimizer=optimizer, step=self.current_step)
+ 
+-            time_series, node_feature, label, site = time_series.cuda(), node_feature.cuda(), label.cuda(), site.cuda()
+-
+-            predict, feat, domain_pred = self.model(time_series, node_feature)
+-
+-            loss_cls = self.loss_fn(predict, label)
+-            if self.prototype_loss_weight > 0:
+-                prototype_loss = self.model.loss([self.model.get_assign_mat()])
+-            else:
+-                prototype_loss = predict.new_tensor(0.0)
+-            loss = loss_cls + self.prototype_loss_weight * prototype_loss
+-
+-            if self.use_domain_adaptation and self.domain_loss_weight > 0:
+-                loss_domain = self.domain_loss_fn(domain_pred, site)
+-                loss = loss + self.domain_loss_weight * loss_domain
+-            else:
+-                loss_domain = predict.new_tensor(0.0)
++            time_series = time_series.cuda()
++            node_feature = node_feature.cuda()
++            label = label.cuda()
+ 
+-            # 保存最后一个 batch 的 domain loss
+-            self.last_domain_loss = loss_domain.item()
++            predict = self.model(time_series, node_feature)
++            loss = self.loss_fn(predict, label)
+ 
+             self.train_loss.update_with_weight(loss.item(), label.shape[0])
+             optimizer.zero_grad()
+@@ -167,7 +145,7 @@ class Train:
+                 time_series = time_series.cuda()
+                 node_feature = node_feature.cuda()
+                 label = label.long().cuda()
+-                output, _, _ = self.model(time_series, node_feature)
++                output = self.model(time_series, node_feature)
+ 
+                 loss = self.loss_fn(output, label)
+                 loss_meter.update_with_weight(loss.item(), label.shape[0])
+@@ -189,7 +167,7 @@ class Train:
+         for time_series, node_feature, label, site in self.train_dataloader:
+             label = label.long()
+             time_series, node_feature, label = time_series.cuda(), node_feature.cuda(), label.cuda()
+-            learable_matrix, _ = self.model(time_series, node_feature)
++            learable_matrix = self.model(time_series, node_feature)
+ 
+             learable_matrixs.append(learable_matrix.cpu().detach().numpy())
+             labels += label.tolist()
+@@ -218,10 +196,6 @@ class Train:
+         val_accuracy_history = []
+ 
+         for epoch in range(self.epochs):
+-            p = epoch / max(self.epochs - 1, 1)
+-            alpha = self.grl_max_alpha * (2.0 / (1.0 + np.exp(-10 * p)) - 1.0)
+-            if hasattr(self.model, "grl"):
+-                self.model.grl.alpha = float(alpha)
+             self.reset_meters()
+             self.train_per_epoch(self.optimizers[0], self.lr_schedulers[0])
+             val_result, val_labels, val_probabilities = self.test_per_epoch(
+@@ -245,13 +219,9 @@ class Train:
+                 val_accuracy_history[-self.selection_smoothing_window:]
+             )
+ 
+-            # ======================
+-            # 安全打印 domain loss
+-            # ======================
+             self.logger.info("=" * 60)
+             self.logger.info(f"Epoch {epoch}")
+             self.logger.info(f"Total Loss    : {self.train_loss.avg:.4f}")
+-            self.logger.info(f"Domain Loss   : {self.last_domain_loss:.4f}  <<< 对齐loss")
+             self.logger.info("=" * 60)
+ 
+             self.logger.info(" | ".join([
+@@ -282,7 +252,6 @@ class Train:
+                 "micro F1": test_result[-4],
+                 "micro recall": test_result[-5],
+                 "micro precision": test_result[-6],
+-                "Domain Loss": self.last_domain_loss,
+                 "Val Accuracy Smoothed": smoothed_val_accuracy
+             })
+ 
+diff --git a/wandb/debug-internal.log b/wandb/debug-internal.log
+index 58962b2..e5c8d02 120000
+--- a/wandb/debug-internal.log
++++ b/wandb/debug-internal.log
+@@ -1 +1 @@
+-offline-run-20260609_165426-j9u0w9kg/logs/debug-internal.log
+\ No newline at end of file
++offline-run-20260609_221756-144xrs5u/logs/debug-internal.log
+\ No newline at end of file
+diff --git a/wandb/debug.log b/wandb/debug.log
+index aca2c4a..252db5a 120000
+--- a/wandb/debug.log
++++ b/wandb/debug.log
+@@ -1 +1 @@
+-offline-run-20260609_165426-j9u0w9kg/logs/debug.log
+\ No newline at end of file
++offline-run-20260609_221756-144xrs5u/logs/debug.log
+\ No newline at end of file
+diff --git a/wandb/latest-run b/wandb/latest-run
+index bae3bcb..3e1d70f 120000
+--- a/wandb/latest-run
++++ b/wandb/latest-run
+@@ -1 +1 @@
+-offline-run-20260609_165426-j9u0w9kg
+\ No newline at end of file
++offline-run-20260609_221756-144xrs5u
+\ No newline at end of file

@@ -1,0 +1,12 @@
+name: Train
+epochs: 50
+tolerance: 20
+selection_metric: val_accuracy
+selection_smoothing_window: 1
+label_smoothing: 0.0
+grad_clip_norm: 0.0
+tune_decision_threshold: false
+threshold_metric: balanced_accuracy
+threshold_min: 0.3
+threshold_max: 0.7
+threshold_steps: 41

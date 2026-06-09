@@ -1,0 +1,14 @@
+data/
+outputs/
+result/
+wandb/
+__pycache__/
+*.pyc
+*.pyo
+*.pkl
+*.pickle
+*.npy
+*.h5
+*.mat
+*.log
+.DS_Store
